@@ -3,19 +3,16 @@ disk tools around it.
 
   - cards are found with `diskutil` and only external SD / USB disks of a sensible size are offered, never the
     Mac's own disk;
-  - writing a raw disk needs administrator rights, so the app asks macOS for them (the normal password prompt)
-    and runs itself again as a small helper (`--mac-write`) that does only the writing, reporting progress
-    through a file the window reads;
+  - writing a raw disk needs permission, so the app asks for the card through macOS's own `authopen` (the normal
+    password prompt), as Raspberry Pi Imager does. Being root is not enough: macOS refuses a root program that opens a
+    card by itself ("Operation not permitted"). The app itself never runs as root;
   - afterwards the card is mounted again so the settings can be added, then ejected.
 """
-import json
 import os
 import plistlib
 import re
-import shlex
+import socket
 import subprocess
-import sys
-import tempfile
 import time
 
 import flasher
@@ -56,102 +53,66 @@ def same_disk(a, b):
     return a['Number'] == b['Number'] and a['Size'] == b['Size']
 
 
+def authopen(path):
+    """Open a disk for reading and writing through macOS's authopen: it shows the password prompt and hands back the open file."""
+    ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        proc = subprocess.Popen(['/usr/libexec/authopen', '-stdoutpipe', '-o', str(os.O_RDWR), path],
+                                stdin=subprocess.DEVNULL, stdout=theirs, stderr=subprocess.PIPE)
+        theirs.close()                                   # so that waiting ends if authopen gives up
+        fds = socket.recv_fds(ours, 64, 1)[1]
+        err = proc.communicate()[1].decode('utf-8', 'replace').strip()
+    finally:
+        ours.close()
+        theirs.close()
+    if fds:
+        return fds[0]
+    if not err or 'cancel' in err.lower() or 'authoriz' in err.lower():
+        raise IOError('macOS did not allow it (the password was not given?), so the card was not touched')
+    raise IOError('macOS would not open the card, so it was not touched: %s' % err[:200])
+
+
 class RawTarget:
-    """/dev/rdiskN, opened by the root helper: unbuffered, and every write is a whole number of sectors."""
+    """/dev/rdiskN, opened through authopen: unbuffered, and every write is a whole number of sectors."""
     def __init__(self, number):
-        self.fd = os.open('/dev/rdisk%d' % int(number), os.O_RDWR)
+        self.fd = authopen('/dev/rdisk%d' % int(number))
 
     def write_at(self, offset, data):
-        os.pwrite(self.fd, data, offset)
+        view = memoryview(data)
+        while view:
+            n = os.pwrite(self.fd, view, offset)
+            view, offset = view[n:], offset + n
 
     def read_at(self, offset, n):
         return os.pread(self.fd, n, offset)
 
     def flush(self):
-        os.fsync(self.fd)
+        try:
+            os.fsync(self.fd)
+        except OSError:                                  # a raw disk has no cache of ours to flush; the read-back check follows
+            pass
 
     def close(self):
         os.close(self.fd)
 
 
-# ---- the root helper ---------------------------------------------------------------------------------
-
-def helper(number, url, size, sha256, status_path, stop_path):
-    """Runs as root (asked for by write()). Unmount, write, check; progress goes to status_path as JSON lines."""
-    def say(**kw):
-        with open(status_path, 'a') as f:
-            f.write(json.dumps(kw) + '\n')
-    try:
-        subprocess.run(['/usr/sbin/diskutil', 'unmountDisk', 'force', '/dev/disk%d' % number], capture_output=True, timeout=60)
-        target = RawTarget(number)
-        last = {'t': 0}
-
-        def progress(stage, done, total):
-            if time.time() - last['t'] > 0.4 or done >= total:
-                last['t'] = time.time()
-                say(stage=stage, done=done, total=total)
-        try:
-            flasher.write_image(flasher.http_opener(url), target, size, sha256, progress, lambda: os.path.exists(stop_path))
-        finally:
-            target.close()
-        say(done_ok=True)
-        return 0
-    except flasher.Cancelled:
-        say(error='cancelled')
-    except Exception as e:
-        say(error=str(e)[:300])
-    return 1
-
-
-def _applescript_string(s):
-    return '"' + s.replace('\\', '\\\\').replace('"', '\\"') + '"'
-
-
-def self_command():
-    """How to run this app again: the bundled executable, or python + this script while developing."""
-    if getattr(sys, 'frozen', False):
-        return [sys.executable]
-    return [sys.executable, os.path.join(os.path.dirname(os.path.abspath(__file__)), 'bob_setup.py')]
-
-
 def write(disk, img, progress, cancel):
-    """Ask for admin rights, then write the card in the helper. progress(stage, done, total) as on Windows."""
-    work = tempfile.mkdtemp(prefix='kevin-setup-')
-    status, stop = os.path.join(work, 'status'), os.path.join(work, 'stop')
-    open(status, 'w').close()
-    cmd = self_command() + ['--mac-write', str(int(disk['Number'])), img['url'], str(int(img['extract_size'])),
-                            img['extract_sha256'], status, stop]
-    shell = ' '.join(shlex.quote(c) for c in cmd)
-    script = 'do shell script %s with administrator privileges with prompt %s' % (
-        _applescript_string(shell), _applescript_string('Kevin Setup needs your password to write the microSD card.'))
-    proc = subprocess.Popen(['/usr/bin/osascript', '-e', script], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    seen, result = 0, {}
-    while True:
-        if cancel() and not os.path.exists(stop):
-            open(stop, 'w').close()
-        with open(status) as f:
-            f.seek(seen)
-            chunk = f.read()
-        seen += len(chunk)
-        for line in chunk.splitlines():
-            try:
-                d = json.loads(line)
-            except ValueError:
-                continue
-            if 'stage' in d:
-                progress(d['stage'], d['done'], d['total'])
-            result.update(d)
-        if proc.poll() is not None:
-            break
-        time.sleep(0.3)
-    err = (proc.stderr.read() or b'').decode('utf-8', 'replace')
-    if result.get('done_ok'):
-        return
-    if result.get('error') == 'cancelled':
-        raise flasher.Cancelled()
-    if 'User canceled' in err or '-128' in err:
-        raise IOError('the password was not given, so the card was not touched')
-    raise IOError(result.get('error') or err.strip()[:200] or 'the card could not be written')
+    """Ask macOS for the card, then write and check it. progress(stage, done, total) as on Windows."""
+    number = int(disk['Number'])
+    if not any(same_disk(disk, d) for d in list_disks()):
+        raise IOError('that card is not there any more: press Refresh and choose it again')
+    subprocess.run(['/usr/sbin/diskutil', 'unmountDisk', 'force', '/dev/disk%d' % number], capture_output=True, timeout=60)
+    target = RawTarget(number)
+    last = {'t': 0}
+
+    def paced(stage, done, total):
+        if time.time() - last['t'] > 0.4 or done >= total:
+            last['t'] = time.time()
+            progress(stage, done, total)
+    try:
+        flasher.write_image(flasher.http_opener(img['url']), target, int(img['extract_size']), img['extract_sha256'], paced, cancel)
+    finally:
+        target.close()
 
 
 def boot_volume(number, wait=60):

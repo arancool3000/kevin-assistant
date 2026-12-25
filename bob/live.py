@@ -68,7 +68,7 @@ def system_instruction(cfg):
     ] if p)
 
 
-def setup_message(cfg, model, decls, instruction=None):
+def setup_message(cfg, model, decls, instruction=None, search=True):
     return {'setup': {
         'model': 'models/' + model,
         'generationConfig': {
@@ -77,7 +77,7 @@ def setup_message(cfg, model, decls, instruction=None):
                              'languageCode': cfg.get('language', 'en-GB')},
         },
         'systemInstruction': {'parts': [{'text': instruction or system_instruction(cfg)}]},
-        'tools': [{'functionDeclarations': decls}, {'googleSearch': {}}],
+        'tools': [{'functionDeclarations': decls}] + ([{'googleSearch': {}}] if search else []),
         # only so Kevin knows the user is still talking (the text is never stored)
         'inputAudioTranscription': {},
     }}
@@ -86,11 +86,11 @@ def setup_message(cfg, model, decls, instruction=None):
 _good_model = {}
 
 
-async def _try(model, cfg, key, decls, instruction):
+async def _try(model, cfg, key, decls, instruction, search=True):
     import websockets
     ws = await websockets.connect(LIVE_URL % key, max_size=None, open_timeout=15)
     try:
-        await ws.send(json.dumps(setup_message(cfg, model, decls, instruction)))
+        await ws.send(json.dumps(setup_message(cfg, model, decls, instruction, search)))
         first = json.loads(await asyncio.wait_for(ws.recv(), timeout=15))
         if 'setupComplete' not in first:
             raise RuntimeError('unexpected first message')
@@ -106,11 +106,22 @@ async def _connect(cfg, key, toolbox, log):
     models = [m for m in (_good_model.get('m'), cfg.get('model'), cfg.get('model_fallback')) if m]
     models = list(dict.fromkeys(models))
     last = None
+    # Some keys (free ones) have no allowance for Google Search: Gemini then refuses the whole conversation as "over quota".
+    # So on that answer try once more without search, and remember it for an hour.
+    no_search = time.time() < _good_model.get('no_search', 0)
     for with_skills in (True, False):
         decls = toolbox.declarations() if with_skills else toolbox.builtin_declarations()
         for model in models:
             try:
-                ws = await _try(model, cfg, key, decls, instruction)
+                try:
+                    ws = await _try(model, cfg, key, decls, instruction, not no_search)
+                except Exception as e:
+                    if no_search or 'quota' not in str(e).lower():
+                        raise
+                    ws = await _try(model, cfg, key, decls, instruction, False)
+                    no_search = True
+                    _good_model['no_search'] = time.time() + 3600
+                    log('no Google Search allowance on this key: talking without web search')
                 _good_model['m'] = model
                 if not with_skills:
                     log('opened without skills: one of the skills has an argument list Gemini refuses')

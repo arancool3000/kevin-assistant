@@ -38,7 +38,7 @@ jobs:
     strategy:
       matrix:
         include:
-          - {os: macos-14, arch: apple-silicon}
+          - {os: macos-15, arch: apple-silicon}
           - {os: macos-15-intel, arch: intel}
     runs-on: ${{ matrix.os }}
     steps:
@@ -50,10 +50,15 @@ jobs:
       - run: pyinstaller --windowed --name "Kevin Setup" --osx-bundle-identifier io.github.arancool3000.kevin-setup --paths setup-windows setup-windows/bob_setup.py
       - name: self-test the built app
         run: |
-          "dist/Kevin Setup.app/Contents/MacOS/Kevin Setup" --selftest || true
+          # as on somebody else's Mac: no certificates where the build machine keeps them. --net: it must still reach Google and raspberrypi.com
+          SSL_CERT_FILE=/nowhere/cert.pem "dist/Kevin Setup.app/Contents/MacOS/Kevin Setup" --selftest --net || true
           cat "dist/Kevin Setup.app/Contents/MacOS/selftest.txt"
           grep -q '^ok' "dist/Kevin Setup.app/Contents/MacOS/selftest.txt"
           rm "dist/Kevin Setup.app/Contents/MacOS/selftest.txt"
+      - name: say why it needs the card, and sign again
+        run: |
+          plutil -insert NSRemovableVolumesUsageDescription -string "Kevin Setup writes Raspberry Pi OS and your settings to the microSD card you choose." "dist/Kevin Setup.app/Contents/Info.plist"
+          codesign --force --deep -s - "dist/Kevin Setup.app" && codesign --verify --deep "dist/Kevin Setup.app"
       - name: zip
         run: |
           cd dist && ditto -c -k --keepParent "Kevin Setup.app" "Kevin-Setup-mac-${{ matrix.arch }}.zip"
