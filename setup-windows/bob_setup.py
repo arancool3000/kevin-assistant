@@ -29,6 +29,17 @@ import flasher
 
 IS_MAC = sys.platform == 'darwin'
 
+
+def use_mac_certificates(bundle='/etc/ssl/cert.pem'):
+    """The bundled Python looks for its trusted certificates in the folder of the Mac it was built on, which is not there on
+    anyone else's, so every https connection failed ("Could not reach Google"). Use the list that comes with macOS."""
+    import ssl
+    if IS_MAC and not ssl.get_default_verify_paths().cafile and os.path.exists(bundle):
+        os.environ['SSL_CERT_FILE'] = bundle
+
+
+use_mac_certificates()          # first of all, before anything is downloaded
+
 REPO = 'arancool3000/kevin-assistant'
 try:
     from _version import TAG            # written by the release workflow: the app installs its own release
@@ -526,6 +537,26 @@ def gradient(t):
     return _mix(GRAD[0], GRAD[1], t * 2) if t < 0.5 else _mix(GRAD[1], GRAD[2], (t - 0.5) * 2)
 
 
+def after_from_any_thread(root):
+    """Make root.after() safe to call from background threads: they leave their call in a queue and the window's own thread
+    picks it up. Some Tk builds (9.0 with Python 3.12) otherwise never run it, and the window waits for ever."""
+    import queue
+    real, waiting, owner = root.after, queue.SimpleQueue(), threading.current_thread()
+
+    def after(ms, func=None, *args):
+        if threading.current_thread() is owner:
+            return real(ms, func, *args)
+        waiting.put((ms, func, args))
+
+    def collect():
+        while not waiting.empty():
+            ms, func, args = waiting.get()
+            real(ms, func, *args)
+        real(50, collect)
+    root.after = after
+    collect()
+
+
 def gui():
     import queue
     import tkinter as tk
@@ -538,6 +569,7 @@ def gui():
         except Exception:
             pass
     root = tk.Tk()
+    after_from_any_thread(root)
     root.title('Kevin Setup')
     root.geometry('980x700')
     root.minsize(900, 640)
@@ -1100,7 +1132,7 @@ def gui():
                     def progress(kind, done, total):
                         stage(1 if kind == 'write' else 2)
                         work['progress'] = (kind, done, total)
-                    if IS_MAC:                      # macOS asks for the password; a helper does the writing
+                    if IS_MAC:                      # macOS asks for the password and hands over the card
                         import flasher_mac
                         flasher_mac.write(disk, img, progress, stop.is_set)
                         work['progress'] = None
@@ -1218,10 +1250,6 @@ DEMO = {'hostname': 'kevin', 'username': 'pi', 'password': 'pa"ss word1', 'wifi_
 
 
 if __name__ == '__main__':
-    if len(sys.argv) == 8 and sys.argv[1] == '--mac-write':     # the Mac's root helper (see flasher_mac.write)
-        import flasher_mac
-        n, url, size, sha, status_path, stop_path = sys.argv[2:]
-        sys.exit(flasher_mac.helper(int(n), url, int(size), sha, status_path, stop_path))
     if '--print' in sys.argv:                 # show what would be written
         for n, t in cloud_init_files(DEMO).items():
             print('==== %s\n%s' % (n, t))
@@ -1245,6 +1273,9 @@ if __name__ == '__main__':
             target.close()
             assert open(os.path.join(tmp, 'card.img'), 'rb').read()[:len(img)] == img
             assert importlib.util.find_spec('paramiko'), 'paramiko is not bundled'
+            if '--net' in sys.argv:                       # secure connections work: Google must answer, and refuse this key
+                assert 'not valid' in test_gemini_key('not-a-real-key')[1], test_gemini_key('not-a-real-key')[1]
+                assert flasher.http_opener(flasher.OS_LIST_URL)(0).status == 200
         except Exception as e:
             ok = False
             msg = repr(e)

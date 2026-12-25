@@ -34,28 +34,35 @@ def test_gradient_ends():
     assert b.gradient(0) == '#2f8cff' and b.gradient(1) == '#a65cf0'
 
 
-def test_mac_helper_writes_and_reports(tmp_path=None):
-    """The Mac's root helper, with a file standing in for /dev/rdiskN and a local 'download'."""
+def test_mac_write_and_vanished_card(tmp_path=None):
+    """The Mac's writer, with a file standing in for /dev/rdiskN and a local 'download'."""
     import hashlib
     import io
     import lzma
     import flasher
     import flasher_mac
-    tmp = str(tmp_path or tempfile.mkdtemp())
     img = os.urandom(3 << 20)
     xz = lzma.compress(img)
-    card = os.path.join(tmp, 'card.img')
-    status, stop = os.path.join(tmp, 'status'), os.path.join(tmp, 'stop')
-    saved = (flasher_mac.RawTarget, flasher.http_opener, flasher_mac.subprocess.run)
+    card = os.path.join(str(tmp_path or tempfile.mkdtemp()), 'card.img')
+    disk = {'Number': 4, 'Size': 32 * 10 ** 9}
+    info = {'url': 'x', 'extract_size': len(img), 'extract_sha256': hashlib.sha256(img).hexdigest()}
+    saved = (flasher_mac.RawTarget, flasher.http_opener, flasher_mac.subprocess.run, flasher_mac.list_disks)
     flasher_mac.RawTarget = lambda n: flasher.FileTarget(card)
     flasher.http_opener = lambda url: (lambda off: io.BytesIO(xz[off:]))
     flasher_mac.subprocess.run = lambda *a, **k: None              # no diskutil here
+    seen = []
     try:
-        assert flasher_mac.helper(4, 'x', len(img), hashlib.sha256(img).hexdigest(), status, stop) == 0
+        flasher_mac.list_disks = lambda: []                        # taken out, or another card in its place: never written
+        try:
+            flasher_mac.write(disk, info, lambda *a: seen.append(a), lambda: False)
+            raise AssertionError('wrote to a card that is not there')
+        except IOError:
+            assert not os.path.exists(card)
+        flasher_mac.list_disks = lambda: [dict(disk)]
+        flasher_mac.write(disk, info, lambda *a: seen.append(a), lambda: False)
     finally:
-        flasher_mac.RawTarget, flasher.http_opener, flasher_mac.subprocess.run = saved
-    lines = [json.loads(x) for x in open(status)]
-    assert lines[-1] == {'done_ok': True} and any(x.get('stage') == 'verify' for x in lines)
+        flasher_mac.RawTarget, flasher.http_opener, flasher_mac.subprocess.run, flasher_mac.list_disks = saved
+    assert any(x[0] == 'verify' for x in seen)
     assert open(card, 'rb').read()[:len(img)] == img
 
 
